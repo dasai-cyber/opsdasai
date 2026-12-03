@@ -198,7 +198,7 @@ export default function PrefacturaPage() {
     setLoading(true);
     const { data: rows, error } = await supabase.from('servicios').select('*');
     if (!error && rows) {
-      const parsed: PrefacturaItem[] = rows.map(r => {
+      const parsed: PrefacturaItem[] = rows.filter(r => r.data?.categoria !== 'gps' && r.data?.type !== 'gps' && !r.id?.startsWith('gps-')).map(r => {
         const dt = r.data || {};
         let cat: CategoriaTipo = 'coordinacion';
         if (r.id?.startsWith('dhl-') || dt.type === 'dhl' || dt.categoria === 'dhl') {

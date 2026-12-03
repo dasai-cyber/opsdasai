@@ -174,7 +174,7 @@ export default function MaestroPage() {
     }
 
     if (!error && rows) {
-      const parsed: MaestroRow[] = rows.map(r => {
+      const parsed: MaestroRow[] = rows.filter(r => r.data?.categoria !== 'gps' && r.data?.type !== 'gps' && !r.id?.startsWith('gps-')).map(r => {
         const dt = r.data || {};
         let cat: CategoriaTipo = 'coordinacion';
         if (r.id?.startsWith('dhl-') || dt.type === 'dhl' || dt.categoria === 'dhl') {

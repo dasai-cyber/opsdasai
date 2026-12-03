@@ -1,4 +1,4 @@
-"use client";
+﻿"use client";
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
@@ -7,7 +7,7 @@ import {
   Cpu, LayoutDashboard, ClipboardList, Monitor, Users, MapPin,
   Package, FileText, FolderOpen, BarChart3, ScrollText, Settings,
   Bell, Search, ChevronDown, LogOut, Menu, X, Circle, Zap, CalendarDays, ShieldCheck, Truck, FileSpreadsheet, Calculator,
-  Key, Heart, Send, ShoppingBag, ShoppingCart, Database, Receipt,
+  Key, Heart, Send, ShoppingBag, ShoppingCart, Database, Receipt, Navigation,
 } from "lucide-react";
 import { CONFIG } from "@/lib/config";
 import { supabase } from "@/lib/supabase";
@@ -31,6 +31,7 @@ const navItems = [
   { href: "/dashboard/coordinacion", icon: ShoppingCart,    label: "Supermercado",      badge: null,  roles: ['administrador','supervisor','operaria'] },
   { href: "/dashboard/paqueteria",   icon: Package,         label: "Paquetería",        badge: null,  roles: ['administrador','supervisor','operaria'] },
   { href: "/dashboard/dhl",          icon: Send,            label: "DHL",               badge: null,  roles: ['administrador','supervisor','operaria'] },
+  { href: "/dashboard/gps",          icon: Navigation,      label: "GPS",               badge: null,  roles: ['administrador','supervisor','operaria'] },
 ];
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {

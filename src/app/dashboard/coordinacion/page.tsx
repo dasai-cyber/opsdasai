@@ -157,7 +157,8 @@ export default function CoordinacionPage() {
         r.data?.type !== 'paqueteria' && 
         r.data?.type !== 'dhl' && 
         r.data?.type !== 'falabella' && 
-        r.data?.type !== 'programacion'
+        r.data?.type !== 'programacion' &&
+        r.data?.categoria !== 'gps' && r.data?.type !== 'gps' && !r.id?.startsWith('gps-')
       );
       const parsed: CoordinacionRow[] = coordRows.map(r => {
         const dt = r.data || {};
