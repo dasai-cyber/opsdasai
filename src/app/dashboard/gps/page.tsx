@@ -5,12 +5,32 @@ import * as XLSX from "xlsx";
 import {
   Navigation, Table2, Map as MapIcon, Search, Calendar, User, Download, RefreshCw,
   ExternalLink, X, Route, Package, Clock, AlertTriangle, Link2, Maximize2, Minimize2, Check,
+  Pencil, Trash2, Copy, Save, CheckCircle2,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { formatDate } from "@/lib/utils";
 
-// ─── Tipos ───────────────────────────────────────────────────────────────────
+// ─── Constantes & Tipos ──────────────────────────────────────────────────────
 const VUELTAS = [1, 2, 3, 4, 5, 6, 7] as const;
+
+const LOCALES_LIST = [
+  "L41 HUECHURABA",
+  "L45 MAIPU",
+  "L95 LA REINA",
+  "L32 GRAN AVENIDA",
+  "L48 CORDILLERA",
+  "L76 DEPARTAMENTAL",
+  "L83 LA FLORIDA",
+  "L73 PUENTE ALTO",
+  "L682 HI SAN JOAQUIN",
+  "L693 LA PINTANA",
+  "L87 SANTA ROSA",
+  "L54 VICUÑA MACKENNA",
+  "L80 LOS MORROS",
+  "L798 SAN BERNARDO",
+  "WALMART PAQUETERIA",
+  "DHL",
+];
 
 interface GpsRow {
   id: string;
@@ -25,7 +45,22 @@ interface GpsRow {
   sg: string[]; // SG1..SG7
   vueltasCount: number;
   sgTotal: number;
+  raw: Record<string, any>; // data original (se conserva al editar/duplicar)
 }
+
+interface ChoferOption {
+  name: string;
+  patente: string;
+  vehiculo: string;
+}
+
+type FormState = Record<string, string>;
+
+const EMPTY_FORM: FormState = {
+  fecha: "", asignadoA: "", patente: "", vehiculo: "", local: "", horaInicio: "", horaTermino: "",
+  v1: "", v2: "", v3: "", v4: "", v5: "", v6: "", v7: "",
+  sg1: "", sg2: "", sg3: "", sg4: "", sg5: "", sg6: "", sg7: "",
+};
 
 const LS_URL_KEY = "gps_panel_url";
 const ENV_URL = process.env.NEXT_PUBLIC_GPS_PANEL_URL || "";
@@ -37,6 +72,22 @@ const toNum = (v: unknown): number => {
   return isNaN(n) ? 0 : n;
 };
 
+const normalizeVehiculoType = (v?: string): string => {
+  if (!v) return "";
+  const s = v.toLowerCase().trim();
+  if (s.includes("camion") || s.includes("camión")) return "Camión";
+  if (s.includes("furgon") || s.includes("furgón")) return "Furgón";
+  return v.trim();
+};
+
+const normalizeVStatus = (v?: string): string => {
+  const s = (v || "").trim();
+  if (!s) return "";
+  const up = s.toUpperCase();
+  if (up === "OK" || up === "NO") return up;
+  return s;
+};
+
 const normalizeDate = (d: string | undefined): string => {
   if (!d) return "";
   const s = String(d).trim();
@@ -45,6 +96,13 @@ const normalizeDate = (d: string | undefined): string => {
   const dmy = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
   if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}`;
   return s;
+};
+
+const normalizeTime = (t: string | undefined): string => {
+  if (!t) return "";
+  const m = String(t).trim().match(/^(\d{1,2}):(\d{2})/);
+  if (!m) return "";
+  return `${m[1].padStart(2, "0")}:${m[2]}`;
 };
 
 const duracion = (ini: string, fin: string): string => {
@@ -80,6 +138,7 @@ export default function GpsPage() {
 
   // Datos
   const [rows, setRows] = useState<GpsRow[]>([]);
+  const [choferesCatalog, setChoferesCatalog] = useState<ChoferOption[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
@@ -97,6 +156,14 @@ export default function GpsPage() {
   const [iframeKey, setIframeKey] = useState(0);
   const [fullscreen, setFullscreen] = useState(false);
 
+  // Editar / Duplicar / Eliminar
+  const [editing, setEditing] = useState<GpsRow | null>(null);
+  const [isDuplicatedCopy, setIsDuplicatedCopy] = useState(false);
+  const [form, setForm] = useState<FormState>(EMPTY_FORM);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+
   useEffect(() => {
     const saved = typeof window !== "undefined" ? localStorage.getItem(LS_URL_KEY) || "" : "";
     const initial = saved || ENV_URL;
@@ -106,28 +173,46 @@ export default function GpsPage() {
 
   const fetchData = useCallback(async () => {
     setError("");
-    // Solo la categoría GPS: data->>categoria = 'gps' (también data->>type = 'gps' o id 'gps-...')
-    const { data, error: err } = await supabase
-      .from("servicios")
-      .select("*")
-      .or("data->>categoria.eq.gps,data->>type.eq.gps,id.like.gps-%");
+    const [serviciosRes, tecnicosRes] = await Promise.all([
+      supabase
+        .from("servicios")
+        .select("*")
+        .or("data->>categoria.eq.gps,data->>type.eq.gps,id.like.gps-%"),
+      supabase.from("tecnicos").select("*"),
+    ]);
 
-    if (err) {
-      setError(err.message);
+    const techPpuMap: Record<string, string> = {};
+    if (tecnicosRes.data) {
+      const catalog: ChoferOption[] = [];
+      tecnicosRes.data.forEach((t: any) => {
+        const name = (t.data?.name || t.name || "").trim();
+        const patente = (t.data?.patente || "").toUpperCase().trim();
+        const vehiculo = normalizeVehiculoType(t.data?.tipoVehiculo || "");
+        if (patente && vehiculo) techPpuMap[patente] = vehiculo;
+        if (name) catalog.push({ name, patente, vehiculo });
+      });
+      catalog.sort((a, b) => a.name.localeCompare(b.name, "es"));
+      setChoferesCatalog(catalog);
+    }
+
+    if (serviciosRes.error) {
+      setError(serviciosRes.error.message);
       setLoading(false);
       return;
     }
 
-    const parsed: GpsRow[] = (data || []).map((r: any) => {
+    const parsed: GpsRow[] = (serviciosRes.data || []).map((r: any) => {
       const dt = r.data || {};
       const v = VUELTAS.map((n) => String(dt[`v${n}`] ?? ""));
       const sg = VUELTAS.map((n) => String(dt[`sg${n}`] ?? (n === 1 ? dt.sg ?? "" : "")));
+      const patente = (dt.patente || "").trim();
+      const vehiculo = dt.vehiculo || techPpuMap[patente.toUpperCase()] || "";
       return {
         id: r.id,
         fecha: dt.fecha || "",
         asignadoA: dt.asignadoA || "",
-        patente: dt.patente || "",
-        vehiculo: dt.vehiculo || "",
+        patente,
+        vehiculo,
         local: dt.local || "",
         horaInicio: dt.horaInicio || "",
         horaTermino: dt.horaTermino || "",
@@ -135,6 +220,7 @@ export default function GpsPage() {
         sg,
         vueltasCount: v.filter((x) => x.trim() !== "").length,
         sgTotal: sg.reduce((a, x) => a + toNum(x), 0),
+        raw: dt,
       };
     });
 
@@ -160,9 +246,165 @@ export default function GpsPage() {
     };
   }, [fetchData]);
 
+  // Cerrar modal con Escape
+  useEffect(() => {
+    if (!editing) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !saving) {
+        setEditing(null);
+        setIsDuplicatedCopy(false);
+        setSaveError("");
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [editing, saving]);
+
+  // ─── Editar / Duplicar / Eliminar ─────────────────────────────────────────
+  const closeModal = () => {
+    if (saving) return;
+    setEditing(null);
+    setIsDuplicatedCopy(false);
+    setSaveError("");
+  };
+
+  const openEdit = (r: GpsRow, duplicated = false) => {
+    const f: FormState = {
+      fecha: normalizeDate(r.fecha),
+      asignadoA: r.asignadoA,
+      patente: r.patente,
+      vehiculo: normalizeVehiculoType(r.vehiculo),
+      local: r.local,
+      horaInicio: normalizeTime(r.horaInicio),
+      horaTermino: normalizeTime(r.horaTermino),
+    };
+    VUELTAS.forEach((n, i) => {
+      f[`v${n}`] = normalizeVStatus(r.v[i]);
+      f[`sg${n}`] = r.sg[i];
+    });
+    setForm(f);
+    setSaveError("");
+    setIsDuplicatedCopy(duplicated);
+    setEditing(r);
+  };
+
+  const handleChoferChange = (val: string) => {
+    const match = choferesCatalog.find((c) => c.name.toLowerCase() === val.trim().toLowerCase());
+    setForm((prev) => ({
+      ...prev,
+      asignadoA: val,
+      patente: match?.patente ? match.patente : prev.patente,
+      vehiculo: match?.vehiculo ? match.vehiculo : prev.vehiculo,
+    }));
+  };
+
+  const handlePatenteChange = (val: string) => {
+    const upper = val.toUpperCase();
+    const match = choferesCatalog.find((c) => c.patente && c.patente === upper.trim());
+    setForm((prev) => ({
+      ...prev,
+      patente: upper,
+      vehiculo: match?.vehiculo ? match.vehiculo : prev.vehiculo,
+    }));
+  };
+
+  const buildData = (base: Record<string, any>, f: FormState) => {
+    const data: Record<string, any> = {
+      ...base,
+      type: "gps",
+      categoria: "gps",
+      fecha: f.fecha,
+      asignadoA: f.asignadoA.trim(),
+      patente: f.patente.trim().toUpperCase(),
+      vehiculo: f.vehiculo,
+      local: f.local.trim(),
+      horaInicio: f.horaInicio,
+      horaTermino: f.horaTermino,
+    };
+    VUELTAS.forEach((n) => {
+      data[`v${n}`] = f[`v${n}`] || "";
+      data[`sg${n}`] = f[`sg${n}`] || "";
+    });
+    if ("sg" in base || f.sg1) data.sg = f.sg1 || "";
+    return data;
+  };
+
+  const handleSave = async () => {
+    if (!editing) return;
+    setSaving(true);
+    setSaveError("");
+    const { error: err } = await supabase
+      .from("servicios")
+      .update({ data: buildData(editing.raw, form) })
+      .eq("id", editing.id);
+    setSaving(false);
+    if (err) {
+      setSaveError("No se pudo guardar: " + err.message);
+      return;
+    }
+    setEditing(null);
+    setIsDuplicatedCopy(false);
+    fetchData();
+  };
+
+  const handleDelete = async (r: GpsRow) => {
+    const quien = r.asignadoA || "sin chofer";
+    if (!window.confirm(`¿Eliminar el turno de ${quien} (${formatDate(r.fecha) || "sin fecha"})?\n\nEsta acción no se puede deshacer.`)) return;
+    setBusyId(r.id);
+    const { error: err } = await supabase.from("servicios").delete().eq("id", r.id);
+    setBusyId(null);
+    if (err) {
+      alert("No se pudo eliminar: " + err.message);
+      return;
+    }
+    setRows((prev) => prev.filter((x) => x.id !== r.id));
+  };
+
+  const handleDuplicate = async (r: GpsRow) => {
+    setBusyId(r.id);
+    const newId = `gps-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const dupData = { ...r.raw, type: "gps", categoria: "gps" };
+    const { error: err } = await supabase
+      .from("servicios")
+      .insert({ id: newId, data: dupData });
+    setBusyId(null);
+    if (err) {
+      alert("No se pudo duplicar: " + err.message);
+      return;
+    }
+    await fetchData();
+    openEdit({ ...r, id: newId, raw: dupData }, true);
+  };
+
+  // Listas de opciones
   const choferes = useMemo(
     () => Array.from(new Set(rows.map((r) => r.asignadoA).filter(Boolean))).sort((a, b) => a.localeCompare(b, "es")),
     [rows]
+  );
+
+  const allChoferNames = useMemo(
+    () => Array.from(new Set([...choferesCatalog.map((c) => c.name), ...choferes])).sort((a, b) => a.localeCompare(b, "es")),
+    [choferesCatalog, choferes]
+  );
+
+  const allPatentes = useMemo(
+    () => Array.from(new Set([...choferesCatalog.map((c) => c.patente), ...rows.map((r) => r.patente)].filter(Boolean))).sort(),
+    [choferesCatalog, rows]
+  );
+
+  const allLocales = useMemo(
+    () => Array.from(new Set([...LOCALES_LIST, ...rows.map((r) => r.local).filter(Boolean)])),
+    [rows]
+  );
+
+  const modalVueltasCount = useMemo(
+    () => VUELTAS.filter((n) => (form[`v${n}`] || "").trim() !== "").length,
+    [form]
+  );
+
+  const modalSgTotal = useMemo(
+    () => VUELTAS.reduce((acc, n) => acc + toNum(form[`sg${n}`]), 0),
+    [form]
   );
 
   const filtered = useMemo(() => {
@@ -247,13 +489,13 @@ export default function GpsPage() {
               <span className="text-[11px] text-slate-500 hidden sm:inline">
                 {lastUpdate ? `Actualizado ${lastUpdate.toLocaleTimeString("es-CL")}` : ""}
               </span>
-              <button onClick={fetchData} className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-white/10 bg-white/5 text-slate-200 hover:bg-white/10">
+              <button onClick={fetchData} className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-white/10 bg-white/5 text-slate-200 hover:bg-white/10 cursor-pointer">
                 <RefreshCw size={14} /> Actualizar
               </button>
               <button
                 onClick={exportExcel}
                 disabled={filtered.length === 0}
-                className="px-4 py-2 rounded-lg text-xs font-bold flex items-center gap-2 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/30 disabled:opacity-50 disabled:cursor-not-allowed"
+                className="px-4 py-2 rounded-lg text-xs font-bold flex items-center gap-2 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/30 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
               >
                 <Download size={14} /> Exportar Excel
               </button>
@@ -273,7 +515,7 @@ export default function GpsPage() {
               <button
                 key={t.id}
                 onClick={() => setTab(t.id)}
-                className={`px-4 py-2.5 text-sm font-semibold flex items-center gap-2 rounded-t-lg border-b-2 transition-colors ${
+                className={`px-4 py-2.5 text-sm font-semibold flex items-center gap-2 rounded-t-lg border-b-2 transition-colors cursor-pointer ${
                   active ? "text-white border-[#ff5aac] bg-white/[0.04]" : "text-slate-400 border-transparent hover:text-slate-200"
                 }`}
               >
@@ -352,7 +594,7 @@ export default function GpsPage() {
             {hasFilters && (
               <button
                 onClick={() => { setSearch(""); setChofer("all"); setFechaDesde(""); setFechaHasta(""); }}
-                className="px-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-400 hover:text-white hover:bg-white/5 border border-white/10 shrink-0"
+                className="px-3.5 py-2.5 rounded-xl text-xs font-semibold text-slate-400 hover:text-white hover:bg-white/5 border border-white/10 shrink-0 cursor-pointer"
               >
                 Limpiar
               </button>
@@ -383,14 +625,15 @@ export default function GpsPage() {
                   ))}
                   <th className="px-3 py-3 font-semibold text-center text-emerald-400">Vueltas</th>
                   <th className="px-3 py-3 font-semibold text-center text-amber-400">Total SG</th>
+                  <th className="px-3 py-3 font-semibold text-right sticky right-0 z-20 border-l border-white/10" style={{ background: "#14161b" }}>Acciones</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5 text-slate-300">
                 {loading ? (
-                  <tr><td colSpan={5 + VUELTAS.length * 2 + 2} className="text-center py-12 text-slate-500">Cargando turnos GPS...</td></tr>
+                  <tr><td colSpan={5 + VUELTAS.length * 2 + 3} className="text-center py-12 text-slate-500">Cargando turnos GPS...</td></tr>
                 ) : filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={5 + VUELTAS.length * 2 + 2} className="text-center py-12 text-slate-500">
+                    <td colSpan={5 + VUELTAS.length * 2 + 3} className="text-center py-12 text-slate-500">
                       {rows.length === 0
                         ? "Aún no hay turnos con categoría GPS en la base de datos."
                         : "Ningún turno coincide con los filtros."}
@@ -398,7 +641,7 @@ export default function GpsPage() {
                   </tr>
                 ) : (
                   filtered.map((r) => (
-                    <tr key={r.id} className="hover:bg-white/[0.03] transition-colors">
+                    <tr key={r.id} className="group hover:bg-white/[0.03] transition-colors">
                       <td className="px-3 py-2.5">{formatDate(r.fecha) || "—"}</td>
                       <td className="px-3 py-2.5 font-semibold text-slate-100 max-w-[200px] truncate" title={r.asignadoA}>{r.asignadoA || "—"}</td>
                       <td className="px-3 py-2.5 font-mono font-bold">
@@ -418,6 +661,37 @@ export default function GpsPage() {
                       ))}
                       <td className="px-3 py-2.5 text-center font-bold text-emerald-400">{r.vueltasCount}</td>
                       <td className="px-3 py-2.5 text-center font-bold text-amber-400">{r.sgTotal.toLocaleString("es-CL")}</td>
+                      <td className="px-3 py-2.5 sticky right-0 border-l border-white/10 bg-[#0d0e11] group-hover:bg-[#15171d] transition-colors">
+                        <div className="flex items-center justify-end gap-1">
+                          <button
+                            onClick={() => openEdit(r)}
+                            disabled={busyId === r.id}
+                            title="Editar turno"
+                            aria-label="Editar turno"
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-blue-300 hover:bg-blue-500/15 disabled:opacity-40 cursor-pointer transition-colors"
+                          >
+                            <Pencil size={14} />
+                          </button>
+                          <button
+                            onClick={() => handleDuplicate(r)}
+                            disabled={busyId === r.id}
+                            title="Duplicar turno"
+                            aria-label="Duplicar turno"
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-emerald-300 hover:bg-emerald-500/15 disabled:opacity-40 cursor-pointer transition-colors"
+                          >
+                            <Copy size={14} />
+                          </button>
+                          <button
+                            onClick={() => handleDelete(r)}
+                            disabled={busyId === r.id}
+                            title="Eliminar turno"
+                            aria-label="Eliminar turno"
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-red-400 hover:bg-red-500/15 disabled:opacity-40 cursor-pointer transition-colors"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </td>
                     </tr>
                   ))
                 )}
@@ -441,19 +715,19 @@ export default function GpsPage() {
             </div>
             {panelUrl && !editingUrl && (
               <>
-                <button onClick={() => setIframeKey((k) => k + 1)} className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-white/10 bg-white/5 text-slate-200 hover:bg-white/10">
+                <button onClick={() => setIframeKey((k) => k + 1)} className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-white/10 bg-white/5 text-slate-200 hover:bg-white/10 cursor-pointer">
                   <RefreshCw size={14} /> Recargar
                 </button>
                 <a href={panelUrl} target="_blank" rel="noopener noreferrer" className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-white/10 bg-white/5 text-slate-200 hover:bg-white/10">
                   <ExternalLink size={14} /> Abrir en pestaña nueva
                 </a>
-                <button onClick={() => setFullscreen((f) => !f)} className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-white/10 bg-white/5 text-slate-200 hover:bg-white/10">
+                <button onClick={() => setFullscreen((f) => !f)} className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-white/10 bg-white/5 text-slate-200 hover:bg-white/10 cursor-pointer">
                   {fullscreen ? <Minimize2 size={14} /> : <Maximize2 size={14} />} {fullscreen ? "Salir" : "Pantalla completa"}
                 </button>
               </>
             )}
             {!editingUrl && (
-              <button onClick={() => setEditingUrl(true)} className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-white/10 bg-white/5 text-slate-200 hover:bg-white/10">
+              <button onClick={() => setEditingUrl(true)} className="px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 border border-white/10 bg-white/5 text-slate-200 hover:bg-white/10 cursor-pointer">
                 <Link2 size={14} /> {panelUrl ? "Cambiar URL" : "Configurar URL"}
               </button>
             )}
@@ -470,10 +744,10 @@ export default function GpsPage() {
                 placeholder="https://tu-panel-gps.vercel.app"
                 className="flex-1 px-3 py-2 rounded-lg border border-white/10 bg-black/30 text-sm text-slate-100 outline-none focus:border-[#ff5aac]"
               />
-              <button onClick={saveUrl} className="px-4 py-2 rounded-lg text-xs font-bold flex items-center justify-center gap-2 text-white" style={{ background: "linear-gradient(135deg, #ff5aac, #700ece)" }}>
+              <button onClick={saveUrl} className="px-4 py-2 rounded-lg text-xs font-bold flex items-center justify-center gap-2 text-white cursor-pointer" style={{ background: "linear-gradient(135deg, #ff5aac, #700ece)" }}>
                 <Check size={14} /> Guardar
               </button>
-              <button onClick={() => { setEditingUrl(false); setUrlDraft(panelUrl); }} className="px-3 py-2 rounded-lg text-xs font-semibold text-slate-400 hover:text-white border border-white/10">
+              <button onClick={() => { setEditingUrl(false); setUrlDraft(panelUrl); }} className="px-3 py-2 rounded-lg text-xs font-semibold text-slate-400 hover:text-white border border-white/10 cursor-pointer">
                 Cancelar
               </button>
             </div>
@@ -499,7 +773,7 @@ export default function GpsPage() {
               <p className="text-sm text-slate-400 mt-1 max-w-md">
                 Configura la URL de tu panel GPS en Vercel para verlo aquí incrustado.
               </p>
-              <button onClick={() => setEditingUrl(true)} className="mt-4 px-4 py-2 rounded-lg text-xs font-bold text-white flex items-center gap-2" style={{ background: "linear-gradient(135deg, #ff5aac, #700ece)" }}>
+              <button onClick={() => setEditingUrl(true)} className="mt-4 px-4 py-2 rounded-lg text-xs font-bold text-white flex items-center gap-2 cursor-pointer" style={{ background: "linear-gradient(135deg, #ff5aac, #700ece)" }}>
                 <Link2 size={14} /> Configurar URL
               </button>
             </div>
@@ -510,6 +784,183 @@ export default function GpsPage() {
               Si el panel aparece en blanco, es porque bloquea ser incrustado (cabecera <code>X-Frame-Options</code> / <code>frame-ancestors</code>); usa «Abrir en pestaña nueva».
             </p>
           )}
+        </div>
+      )}
+
+      {/* ── Modal editar (también se abre al duplicar para ajustar la copia) ── */}
+      {editing && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center p-4" style={{ background: "rgba(0,0,0,0.75)", backdropFilter: "blur(4px)" }}>
+          <div className="w-full max-w-3xl max-h-[92vh] overflow-y-auto rounded-2xl shadow-2xl" style={{ background: "#1b1e24", border: "1px solid rgba(255,255,255,0.08)" }}>
+            <div className="flex items-center justify-between p-5 border-b border-white/10">
+              <div>
+                <h3 className="text-lg font-bold text-slate-100">
+                  {isDuplicatedCopy ? "Turno duplicado — Editar copia" : "Editar turno GPS"}
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Los cambios se guardan en la base de datos y se reflejan al instante.
+                </p>
+              </div>
+              <button onClick={closeModal} className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-white/5 cursor-pointer">
+                <X size={20} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5">
+              {isDuplicatedCopy && (
+                <div className="p-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-300 text-xs flex items-center gap-2">
+                  <CheckCircle2 size={15} className="shrink-0" />
+                  <span>Se creó una copia exacta del turno. Ajusta los campos que necesites (por ejemplo la fecha o chofer) o cierra para dejarla igual.</span>
+                </div>
+              )}
+
+              {saveError && (
+                <div className="p-3 rounded-xl border border-red-500/30 bg-red-500/10 text-red-300 text-xs flex items-center gap-2">
+                  <AlertTriangle size={15} className="shrink-0" />
+                  <span>{saveError}</span>
+                </div>
+              )}
+
+              <datalist id="gps-choferes">{allChoferNames.map((c) => <option key={c} value={c} />)}</datalist>
+              <datalist id="gps-ppus">{allPatentes.map((p) => <option key={p} value={p} />)}</datalist>
+              <datalist id="gps-locales">{allLocales.map((l) => <option key={l} value={l} />)}</datalist>
+
+              <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold mb-1.5 text-slate-400">
+                    Fecha {form.fecha && <span className="font-mono text-slate-500 ml-1">({formatDate(form.fecha)})</span>}
+                  </label>
+                  <input
+                    type="date"
+                    value={form.fecha}
+                    onChange={(e) => setForm({ ...form, fecha: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-white/10 bg-black/20 text-sm text-slate-200 outline-none focus:border-[#ff5aac] [color-scheme:dark]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1.5 text-slate-400">Chofer</label>
+                  <input
+                    type="text"
+                    list="gps-choferes"
+                    value={form.asignadoA}
+                    onChange={(e) => handleChoferChange(e.target.value)}
+                    placeholder="Nombre del chofer"
+                    className="w-full px-3 py-2 rounded-lg border border-white/10 bg-black/20 text-sm text-slate-200 outline-none focus:border-[#ff5aac]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1.5 text-slate-400">PPU</label>
+                  <input
+                    type="text"
+                    list="gps-ppus"
+                    value={form.patente}
+                    onChange={(e) => handlePatenteChange(e.target.value)}
+                    placeholder="Ej: ABCD12"
+                    className="w-full px-3 py-2 rounded-lg border border-white/10 bg-black/20 text-sm font-mono uppercase text-slate-200 outline-none focus:border-[#ff5aac]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1.5 text-slate-400">Vehículo</label>
+                  <select
+                    value={form.vehiculo}
+                    onChange={(e) => setForm({ ...form, vehiculo: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-white/10 bg-[#0f172a] text-sm text-slate-200 outline-none focus:border-[#ff5aac] cursor-pointer"
+                  >
+                    <option value="">Seleccionar...</option>
+                    <option value="Furgón">Furgón</option>
+                    <option value="Camión">Camión</option>
+                    {form.vehiculo && !["Furgón", "Camión"].includes(form.vehiculo) && <option value={form.vehiculo}>{form.vehiculo}</option>}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold mb-1.5 text-slate-400">Local</label>
+                  <input
+                    type="text"
+                    list="gps-locales"
+                    value={form.local}
+                    onChange={(e) => setForm({ ...form, local: e.target.value })}
+                    placeholder="Seleccionar o escribir..."
+                    className="w-full px-3 py-2 rounded-lg border border-white/10 bg-black/20 text-sm text-slate-200 outline-none focus:border-[#ff5aac]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1.5 text-slate-400">Inicio</label>
+                    <input
+                      type="time"
+                      value={form.horaInicio}
+                      onChange={(e) => setForm({ ...form, horaInicio: e.target.value })}
+                      className="w-full px-2.5 py-2 rounded-lg border border-white/10 bg-black/20 text-sm text-slate-200 outline-none focus:border-[#ff5aac] [color-scheme:dark]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1.5 text-slate-400">Término</label>
+                    <input
+                      type="time"
+                      value={form.horaTermino}
+                      onChange={(e) => setForm({ ...form, horaTermino: e.target.value })}
+                      className="w-full px-2.5 py-2 rounded-lg border border-white/10 bg-black/20 text-sm text-slate-200 outline-none focus:border-[#ff5aac] [color-scheme:dark]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 rounded-xl border border-white/5 bg-white/[0.02]">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                  <span className="text-xs font-bold uppercase tracking-wider text-slate-500">Vueltas y SG</span>
+                  <div className="flex items-center gap-3 text-[11px] text-slate-400">
+                    <span>Duración: <strong className="text-slate-200">{duracion(form.horaInicio, form.horaTermino)}</strong></span>
+                    <span>Vueltas: <strong className="text-emerald-400">{modalVueltasCount}</strong></span>
+                    <span>Total SG: <strong className="text-amber-400">{modalSgTotal.toLocaleString("es-CL")}</strong></span>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+                  {VUELTAS.map((n) => (
+                    <div key={n} className="space-y-1.5">
+                      <label className="block text-xs font-semibold text-slate-300">V{n}</label>
+                      <select
+                        value={form[`v${n}`]}
+                        onChange={(e) => setForm({ ...form, [`v${n}`]: e.target.value })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-white/10 bg-[#0f172a] text-xs text-slate-200 outline-none focus:border-[#ff5aac] cursor-pointer"
+                      >
+                        <option value="">—</option>
+                        <option value="OK">OK</option>
+                        <option value="NO">NO</option>
+                        {form[`v${n}`] && !["OK", "NO"].includes(form[`v${n}`]) && <option value={form[`v${n}`]}>{form[`v${n}`]}</option>}
+                      </select>
+                      <label className="block text-xs font-semibold text-amber-400/90">SG{n}</label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={form[`sg${n}`]}
+                        onChange={(e) => setForm({ ...form, [`sg${n}`]: e.target.value })}
+                        className="w-full px-2 py-1.5 rounded-lg border border-white/10 bg-black/20 text-xs text-slate-200 outline-none focus:border-[#ff5aac]"
+                        placeholder="0"
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-3 p-5 border-t border-white/10 bg-black/20">
+              <button onClick={closeModal} className="px-4 py-2 rounded-lg text-sm font-medium text-slate-400 hover:text-slate-200 cursor-pointer">
+                {isDuplicatedCopy ? "Cerrar (dejar copia así)" : "Cancelar"}
+              </button>
+              <button
+                onClick={handleSave}
+                disabled={saving}
+                className="px-5 py-2 rounded-lg text-sm font-bold text-white flex items-center gap-2 disabled:opacity-60 cursor-pointer"
+                style={{ background: "linear-gradient(135deg, #ff5aac, #700ece)" }}
+              >
+                <Save size={15} /> {saving ? "Guardando..." : "Guardar cambios"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
